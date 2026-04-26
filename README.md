@@ -3,9 +3,10 @@
 A [pi](https://pi.dev) extension for quickly drawing something and attaching it to the current prompt.
 
 Press `Ctrl+Shift+C` or run `/draw` to open a browser window with a tldraw
-infinite canvas. Click **Submit to Pi** to export the current page as a PNG,
-save it under `/tmp`, and append the image path to the current pi prompt as an
-`@/tmp/...png` attachment.
+infinite canvas. You can also run `/draw excalidraw` to use Excalidraw instead.
+Click **Submit to Pi** to export the current canvas as a PNG, save it under
+`/tmp`, and append the image path to the current pi prompt as an `@/tmp/...png`
+attachment.
 
 The browser window can stay open. Every time you click **Submit to Pi**, pi
 receives a fresh screenshot path in the active prompt. If you close the browser
@@ -31,8 +32,9 @@ pi install .
 
 ## Usage
 
-- `Ctrl+Shift+C` — open the drawing canvas.
-- `/draw` — fallback command for terminals that intercept `Ctrl+Shift+C`.
+- `Ctrl+Shift+C` — open the default tldraw canvas.
+- `/draw` or `/draw tldraw` — open the tldraw canvas.
+- `/draw excalidraw` — open the Excalidraw canvas.
 - **Submit to Pi** — save the canvas as a PNG in `/tmp` and append its `@path` to the current prompt.
 
 ## Notes
@@ -40,4 +42,5 @@ pi install .
 - The local server is started lazily on first use.
 - The server binds to `127.0.0.1` on a random free port.
 - Screenshots are written to `/tmp/pi-draw-*.png`.
-- The tldraw web UI is loaded from public CDNs (`esm.sh` and `unpkg.com`).
+- The tldraw and Excalidraw web UIs are loaded from public CDNs (`esm.sh` and `unpkg.com`).
+- tldraw and Excalidraw use separate browser persistence and their editable scene formats are not converted between each other.

@@ -1,13 +1,14 @@
 {
   "name": "pi-draw",
   "version": "0.1.0",
-  "description": "A pi extension that opens a tldraw canvas and submits drawings as prompt image attachments.",
+  "description": "A pi extension that opens a tldraw or Excalidraw canvas and submits drawings as prompt image attachments.",
   "license": "MIT",
   "type": "module",
   "keywords": [
     "pi-package",
     "pi-extension",
     "tldraw",
+    "excalidraw",
     "drawing",
     "canvas"
   ],
