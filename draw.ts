@@ -1,38 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { join } from "node:path";
-
-const HOST = "127.0.0.1";
-const TMP_DIR = "/tmp";
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-const TLDRAW_VERSION = "4.5.10";
-const EXCALIDRAW_VERSION = "0.18.0";
-const REACT_VERSION = "19.2.1";
-
-type DrawEngine = "tldraw" | "excalidraw";
-
-type SubmitResult = {
-	path: string;
-	inserted: boolean;
-};
+import { createDrawServer } from "./server.ts";
+import { parseDrawEngine, type DrawEngine } from "./shared.ts";
 
 export default function (pi: ExtensionAPI) {
-	let server: Server | undefined;
-	let baseUrl: string | undefined;
-	let token = randomUUID();
 	let lastCtx: ExtensionContext | undefined;
-	let pageConnected = false;
-	const eventClients = new Set<ServerResponse>();
 
 	function setLastCtx(ctx: ExtensionContext) {
 		lastCtx = ctx;
 	}
 
 	function setPageConnected(connected: boolean) {
-		pageConnected = connected;
 		if (lastCtx?.hasUI) {
 			lastCtx.ui.setStatus("draw", connected ? "draw: open" : undefined);
 		}
@@ -50,142 +28,19 @@ export default function (pi: ExtensionAPI) {
 		return true;
 	}
 
-	async function handleSubmit(req: IncomingMessage): Promise<SubmitResult> {
-		const body = await readRequestBody(req, MAX_UPLOAD_BYTES);
-		if (body.length === 0) {
-			throw httpError(400, "Empty screenshot upload.");
-		}
-		if (!isPng(body)) {
-			throw httpError(415, "Expected a PNG screenshot.");
-		}
-
-		const fileName = `pi-draw-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.png`;
-		const filePath = join(TMP_DIR, fileName);
-		await writeFile(filePath, body, { mode: 0o600 });
-
-		const inserted = insertScreenshotIntoPrompt(filePath);
-		return { path: filePath, inserted };
-	}
-
-	async function handleRequest(req: IncomingMessage, res: ServerResponse) {
-		const url = new URL(req.url ?? "/", `http://${HOST}`);
-
-		if (req.method === "GET" && url.pathname === "/favicon.ico") {
-			res.writeHead(204);
-			res.end();
-			return;
-		}
-
-		if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/draw")) {
-			if (url.searchParams.get("token") !== token) {
-				writeText(res, 403, "Forbidden");
-				return;
-			}
-			writeHtml(res, renderUnifiedPage(token, parseDrawEngine(url.searchParams.get("engine"))));
-			return;
-		}
-
-		if (req.method === "GET" && url.pathname === "/events") {
-			if (url.searchParams.get("token") !== token) {
-				writeText(res, 403, "Forbidden");
-				return;
-			}
-			handleEvents(req, res);
-			return;
-		}
-
-		if (req.method === "POST" && url.pathname === "/closed") {
-			if (url.searchParams.get("token") !== token) {
-				writeJson(res, 403, { ok: false, error: "Forbidden" });
-				return;
-			}
-			for (const client of eventClients) {
-				client.end();
-			}
-			eventClients.clear();
-			setPageConnected(false);
-			writeJson(res, 200, { ok: true });
-			return;
-		}
-
-		if (req.method === "POST" && url.pathname === "/submit") {
-			if (url.searchParams.get("token") !== token) {
-				writeJson(res, 403, { ok: false, error: "Forbidden" });
-				return;
-			}
-
-			try {
-				const result = await handleSubmit(req);
-				writeJson(res, 200, { ok: true, ...result });
-			} catch (error) {
-				const statusCode = getHttpStatus(error);
-				writeJson(res, statusCode, { ok: false, error: error instanceof Error ? error.message : String(error) });
-			}
-			return;
-		}
-
-		writeText(res, 404, "Not found");
-	}
-
-	function handleEvents(req: IncomingMessage, res: ServerResponse) {
-		res.writeHead(200, {
-			"Content-Type": "text/event-stream; charset=utf-8",
-			"Cache-Control": "no-cache, no-store, must-revalidate",
-			Connection: "keep-alive",
-			"X-Accel-Buffering": "no",
-		});
-		res.write("event: ready\ndata: {}\n\n");
-		eventClients.add(res);
-		setPageConnected(true);
-
-		const ping = setInterval(() => {
-			if (!res.destroyed) res.write(": ping\n\n");
-		}, 15_000);
-
-		req.on("close", () => {
-			clearInterval(ping);
-			eventClients.delete(res);
-			setPageConnected(eventClients.size > 0);
-		});
-	}
-
-	async function ensureServer(): Promise<string> {
-		if (server && baseUrl) return baseUrl;
-
-		token = randomUUID();
-		server = createServer((req, res) => {
-			void handleRequest(req, res).catch((error) => {
-				const message = error instanceof Error ? error.message : String(error);
-				if (!res.headersSent) {
-					writeJson(res, 500, { ok: false, error: message });
-				} else {
-					res.end();
-				}
-			});
-		});
-
-		await new Promise<void>((resolve, reject) => {
-			server!.once("error", reject);
-			server!.listen(0, HOST, () => resolve());
-		});
-
-		const address = server.address();
-		if (!address || typeof address === "string") {
-			throw new Error("Could not determine draw server port.");
-		}
-
-		baseUrl = `http://${HOST}:${address.port}`;
-		return baseUrl;
-	}
+	const drawServer = createDrawServer({
+		insertScreenshotIntoPrompt,
+		onConnectionChange: setPageConnected,
+	});
 
 	async function openCanvas(ctx: ExtensionContext, engine: DrawEngine = "excalidraw") {
 		setLastCtx(ctx);
-		const urlBase = await ensureServer();
-		const url = `${urlBase}/draw?token=${encodeURIComponent(token)}&engine=${encodeURIComponent(engine)}`;
+		const urlBase = await drawServer.ensureServer();
+		const url = `${urlBase}/draw?token=${encodeURIComponent(drawServer.getToken())}&engine=${encodeURIComponent(engine)}`;
 
 		try {
 			await openBrowser(url);
-			const message = pageConnected
+			const message = drawServer.isPageConnected()
 				? "Drawing canvas reopened. Click Submit to add a screenshot to the prompt."
 				: "Drawing canvas opened. Click Submit to add a screenshot to the prompt.";
 			ctx.ui.notify(message, "info");
@@ -194,26 +49,12 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	async function shutdownServer() {
-		for (const client of eventClients) {
-			client.end();
-		}
-		eventClients.clear();
-		setPageConnected(false);
-
-		if (!server) return;
-		const serverToClose = server;
-		server = undefined;
-		baseUrl = undefined;
-		await new Promise<void>((resolve) => serverToClose.close(() => resolve()));
-	}
-
 	pi.on("session_start", (_event, ctx) => {
 		setLastCtx(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
-		await shutdownServer();
+		await drawServer.shutdown();
 		lastCtx = undefined;
 	});
 
@@ -241,74 +82,6 @@ export default function (pi: ExtensionAPI) {
 	});
 }
 
-async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
-	const chunks: Buffer[] = [];
-	let total = 0;
-
-	for await (const chunk of req) {
-		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-		total += buffer.length;
-		if (total > maxBytes) {
-			throw httpError(413, `Screenshot is too large. Maximum size is ${Math.round(maxBytes / 1024 / 1024)}MB.`);
-		}
-		chunks.push(buffer);
-	}
-
-	return Buffer.concat(chunks);
-}
-
-function isPng(buffer: Buffer): boolean {
-	return (
-		buffer.length >= 8 &&
-		buffer[0] === 0x89 &&
-		buffer[1] === 0x50 &&
-		buffer[2] === 0x4e &&
-		buffer[3] === 0x47 &&
-		buffer[4] === 0x0d &&
-		buffer[5] === 0x0a &&
-		buffer[6] === 0x1a &&
-		buffer[7] === 0x0a
-	);
-}
-
-function httpError(statusCode: number, message: string): Error & { statusCode: number } {
-	const error = new Error(message) as Error & { statusCode: number };
-	error.statusCode = statusCode;
-	return error;
-}
-
-function getHttpStatus(error: unknown): number {
-	if (error && typeof error === "object" && "statusCode" in error) {
-		const statusCode = Number((error as { statusCode: unknown }).statusCode);
-		if (Number.isInteger(statusCode) && statusCode >= 400 && statusCode < 600) return statusCode;
-	}
-	return 500;
-}
-
-function writeHtml(res: ServerResponse, html: string) {
-	res.writeHead(200, {
-		"Content-Type": "text/html; charset=utf-8",
-		"Cache-Control": "no-cache, no-store, must-revalidate",
-	});
-	res.end(html);
-}
-
-function writeText(res: ServerResponse, statusCode: number, text: string) {
-	res.writeHead(statusCode, {
-		"Content-Type": "text/plain; charset=utf-8",
-		"Cache-Control": "no-cache, no-store, must-revalidate",
-	});
-	res.end(text);
-}
-
-function writeJson(res: ServerResponse, statusCode: number, value: unknown) {
-	res.writeHead(statusCode, {
-		"Content-Type": "application/json; charset=utf-8",
-		"Cache-Control": "no-cache, no-store, must-revalidate",
-	});
-	res.end(JSON.stringify(value));
-}
-
 function openBrowser(url: string): Promise<void> {
 	const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
 	const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
@@ -321,316 +94,4 @@ function openBrowser(url: string): Promise<void> {
 			resolve();
 		});
 	});
-}
-
-function parseDrawEngine(args: unknown): DrawEngine {
-	const values = Array.isArray(args) ? args : typeof args === "string" ? args.split(/\s+/) : [];
-	const first = values.find((value) => typeof value === "string" && value.trim().length > 0);
-	const engine = typeof first === "string" ? first.trim().toLowerCase() : "";
-	return engine === "tldraw" ? "tldraw" : "excalidraw";
-}
-
-function renderUnifiedPage(token: string, initialEngine: DrawEngine): string {
-	const tokenJson = JSON.stringify(token);
-	const initialEngineJson = JSON.stringify(initialEngine);
-	const tldrawVersion = encodeURIComponent(TLDRAW_VERSION);
-	const excalidrawVersion = encodeURIComponent(EXCALIDRAW_VERSION);
-	const reactVersion = encodeURIComponent(REACT_VERSION);
-	return `<!doctype html>
-<html lang="en">
-<head>
-	<meta charset="utf-8" />
-	<meta name="viewport" content="width=device-width, initial-scale=1" />
-	<title>pi draw</title>
-	<script>
-		window.EXCALIDRAW_ASSET_PATH = "https://unpkg.com/@excalidraw/excalidraw@${excalidrawVersion}/dist/prod/";
-	</script>
-	<link rel="stylesheet" href="https://unpkg.com/tldraw@${tldrawVersion}/tldraw.css" />
-	<link rel="stylesheet" href="https://unpkg.com/@excalidraw/excalidraw@${excalidrawVersion}/dist/prod/index.css" />
-	<style>
-		* { box-sizing: border-box; }
-		html, body, #root { width: 100%; height: 100%; margin: 0; }
-		body {
-			background: #ffffff;
-			overflow: hidden;
-		}
-		#root { position: fixed; inset: 0; }
-
-		.draw-submit-wrap {
-			position: fixed;
-			right: 0;
-			bottom: 0;
-			z-index: 10000;
-			display: flex;
-			align-items: center;
-			gap: 8px;
-			padding: 8px;
-			border: 1px solid rgba(0, 0, 0, 0.08);
-			border-right: 0;
-			border-bottom: 0;
-			border-radius: 20px 0 0 0;
-			background: rgba(255, 255, 255, 0.94);
-			box-shadow: 0 3px 10px rgba(0, 0, 0, 0.16), 0 18px 42px rgba(0, 0, 0, 0.12);
-			backdrop-filter: blur(18px) saturate(1.15);
-		}
-
-		.engine-select {
-			appearance: none;
-			border: 1px solid rgba(0, 0, 0, 0.15);
-			border-radius: 10px;
-			background: rgba(255, 255, 255, 0.9);
-			color: #1a1a1a;
-			cursor: pointer;
-			font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-			font-size: 13px;
-			font-weight: 500;
-			padding: 10px 28px 10px 12px;
-			background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23555' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
-			background-repeat: no-repeat;
-			background-position: right 8px center;
-			transition: border-color 120ms ease;
-		}
-
-		.engine-select:hover { border-color: rgba(0, 0, 0, 0.3); }
-		.engine-select:focus {
-			outline: none;
-			border-color: #2f80ed;
-			box-shadow: 0 0 0 2px rgba(47, 128, 237, 0.2);
-		}
-
-		.draw-button {
-			appearance: none;
-			border: 0;
-			border-radius: 12px;
-			background: #2f80ed;
-			color: white;
-			cursor: pointer;
-			font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-			font-size: 15px;
-			font-weight: 700;
-			line-height: 1;
-			padding: 17px 22px;
-			box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
-			transition: transform 120ms ease, background 120ms ease, opacity 120ms ease;
-		}
-
-		.draw-button:hover:not(:disabled) { background: #2374df; }
-		.draw-button:active:not(:disabled) { transform: scale(0.97); }
-		.draw-button:disabled { opacity: 0.5; cursor: default; }
-		.draw-button.is-submitting { opacity: 0.72; }
-		.draw-button.did-submit { background: #1f9d55; }
-		.draw-button.did-error { background: #d64545; }
-
-		@media (prefers-reduced-motion: reduce) {
-			.draw-button, .engine-select { transition: none; }
-		}
-	</style>
-</head>
-<body>
-	<div id="root"></div>
-
-	<script type="module">
-		import React from "https://esm.sh/react@${reactVersion}";
-		import { createRoot } from "https://esm.sh/react-dom@${reactVersion}/client";
-		import { Tldraw } from "https://esm.sh/tldraw@${tldrawVersion}?deps=react@${reactVersion},react-dom@${reactVersion}";
-		import { Excalidraw, exportToBlob } from "https://esm.sh/@excalidraw/excalidraw@${excalidrawVersion}?deps=react@${reactVersion},react-dom@${reactVersion}";
-
-		const TOKEN = ${tokenJson};
-		const INITIAL_ENGINE = ${initialEngineJson};
-		const EXCALIDRAW_STORAGE_KEY = "pi-draw-excalidraw-canvas";
-
-		function loadSavedScene() {
-			try {
-				const saved = localStorage.getItem(EXCALIDRAW_STORAGE_KEY);
-				return saved ? JSON.parse(saved) : null;
-			} catch (error) {
-				console.warn("Could not load saved Excalidraw scene", error);
-				return null;
-			}
-		}
-
-		function saveScene(elements, appState, files) {
-			try {
-				localStorage.setItem(EXCALIDRAW_STORAGE_KEY, JSON.stringify({
-					elements,
-					appState: {
-						viewBackgroundColor: appState.viewBackgroundColor,
-						currentItemStrokeColor: appState.currentItemStrokeColor,
-						currentItemBackgroundColor: appState.currentItemBackgroundColor,
-						currentItemFillStyle: appState.currentItemFillStyle,
-						currentItemStrokeWidth: appState.currentItemStrokeWidth,
-						currentItemStrokeStyle: appState.currentItemStrokeStyle,
-						currentItemRoughness: appState.currentItemRoughness,
-						currentItemOpacity: appState.currentItemOpacity,
-						currentItemFontFamily: appState.currentItemFontFamily,
-						currentItemFontSize: appState.currentItemFontSize,
-						currentItemTextAlign: appState.currentItemTextAlign,
-						currentItemStartArrowhead: appState.currentItemStartArrowhead,
-						currentItemEndArrowhead: appState.currentItemEndArrowhead,
-						scrollX: appState.scrollX,
-						scrollY: appState.scrollY,
-						zoom: appState.zoom,
-					},
-					files,
-				}));
-			} catch (error) {
-				console.warn("Could not save Excalidraw scene", error);
-			}
-		}
-
-		const events = new EventSource("/events?token=" + encodeURIComponent(TOKEN));
-
-		function notifyClosed() {
-			try {
-				navigator.sendBeacon("/closed?token=" + encodeURIComponent(TOKEN), new Blob([], { type: "text/plain" }));
-			} catch (_) {
-				// Best effort only.
-			}
-		}
-		window.addEventListener("pagehide", notifyClosed);
-		window.addEventListener("beforeunload", notifyClosed);
-
-		function App() {
-			const [activeEngine, setActiveEngine] = React.useState(INITIAL_ENGINE);
-			const [engineReady, setEngineReady] = React.useState(false);
-			const [submitting, setSubmitting] = React.useState(false);
-			const [feedbackState, setFeedbackState] = React.useState("");
-			const editorRef = React.useRef(null);
-			const excalidrawAPIRef = React.useRef(null);
-			const feedbackTimerRef = React.useRef(null);
-
-			React.useEffect(() => {
-				setEngineReady(false);
-				if (activeEngine === "tldraw") {
-					excalidrawAPIRef.current = null;
-				}
-			}, [activeEngine]);
-
-			function flashFeedback(state) {
-				setFeedbackState(state);
-				if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
-				feedbackTimerRef.current = setTimeout(() => setFeedbackState(""), 650);
-			}
-
-			async function submitDrawing() {
-				if (!engineReady || submitting) return;
-				setSubmitting(true);
-				try {
-					let blob;
-					if (activeEngine === "tldraw") {
-						const editor = editorRef.current;
-						const ids = Array.from(editor.getCurrentPageShapeIds());
-						if (ids.length === 0) {
-							setSubmitting(false);
-							flashFeedback("did-error");
-							return;
-						}
-						if (editor.fonts?.loadRequiredFontsForCurrentPage) {
-							await editor.fonts.loadRequiredFontsForCurrentPage(editor.options.maxFontsToLoadBeforeRender);
-						}
-						const result = await editor.toImage(ids, {
-							format: "png",
-							background: true,
-							padding: 48,
-							scale: 2,
-							darkMode: false,
-						});
-						if (!result?.blob) throw new Error("Could not render this drawing.");
-						blob = result.blob;
-					} else {
-						const api = excalidrawAPIRef.current;
-						const elements = api.getSceneElements();
-						if (elements.length === 0) {
-							setSubmitting(false);
-							flashFeedback("did-error");
-							return;
-						}
-						const appState = api.getAppState();
-						const files = api.getFiles();
-						blob = await exportToBlob({
-							elements,
-							appState: {
-								...appState,
-								exportBackground: true,
-								exportWithDarkMode: false,
-								viewBackgroundColor: appState.viewBackgroundColor || "#ffffff",
-							},
-							files,
-							mimeType: "image/png",
-							exportPadding: 48,
-							getDimensions: (width, height) => ({
-								width: width * 2,
-								height: height * 2,
-								scale: 2,
-							}),
-						});
-						if (!blob) throw new Error("Could not render this drawing.");
-					}
-					const response = await fetch("/submit?token=" + encodeURIComponent(TOKEN), {
-						method: "POST",
-						headers: { "Content-Type": "image/png" },
-						body: blob,
-					});
-					const data = await response.json().catch(() => ({}));
-					if (!response.ok || !data.ok) {
-						throw new Error(data.error || response.statusText || "Submit failed");
-					}
-					flashFeedback(data.inserted ? "did-submit" : "did-error");
-				} catch (error) {
-					console.error(error);
-					flashFeedback("did-error");
-				} finally {
-					setSubmitting(false);
-				}
-			}
-
-			const buttonClass = ["draw-button", submitting ? "is-submitting" : "", feedbackState]
-				.filter(Boolean)
-				.join(" ");
-
-			const canvas = activeEngine === "tldraw"
-				? React.createElement(Tldraw, {
-						persistenceKey: "pi-draw-canvas",
-						autoFocus: true,
-						onMount: (editor) => {
-							editorRef.current = editor;
-							setEngineReady(true);
-							return () => { editorRef.current = null; };
-						},
-					})
-				: React.createElement(Excalidraw, {
-						excalidrawAPI: (api) => {
-							excalidrawAPIRef.current = api;
-							setEngineReady(true);
-						},
-						initialData: loadSavedScene(),
-						onChange: saveScene,
-					});
-
-			return React.createElement(React.Fragment, null,
-				canvas,
-				React.createElement("div", { className: "draw-submit-wrap" },
-					React.createElement("select", {
-						className: "engine-select",
-						value: activeEngine,
-						onChange: (e) => setActiveEngine(e.target.value),
-					},
-						React.createElement("option", { value: "excalidraw" }, "Excalidraw"),
-						React.createElement("option", { value: "tldraw" }, "tldraw"),
-					),
-					React.createElement("button", {
-						className: buttonClass,
-						type: "button",
-						disabled: !engineReady || submitting,
-						onClick: submitDrawing,
-						"aria-busy": submitting ? "true" : "false",
-					}, "Submit to Pi"),
-				),
-			);
-		}
-
-		createRoot(document.getElementById("root")).render(React.createElement(App));
-	</script>
-</body>
-</html>`;
 }
