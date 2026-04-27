@@ -8,6 +8,14 @@ schema: spec-driven
 #     Tech stack: TypeScript, React, Node.js
 #     We use conventional commits
 #     Domain: e-commerce platform
+context: |
+  Project: pi-draw, a pi coding agent extension.
+  Tech stack: TypeScript, Node.js, local HTTP server, and browser-side React page.
+  Entrypoint: package.json pi.extensions points to the root-level ./draw.ts file.
+  Module organization: this is a small project; prefer flat root-level modules and avoid unnecessary src directories or over-splitting.
+  Packaging convention: package.json#files must explicitly include all runtime TypeScript modules.
+  Commit convention: Git commit messages must follow Conventional Commits, such as feat:, fix:, refactor:, docs:, chore:, and test:.
+  Language convention: communicate with users in Chinese by default; OpenSpec artifacts, task descriptions, and summaries should also default to Chinese. Code identifiers, commands, file paths, and specification keywords may remain in English.
 
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.
