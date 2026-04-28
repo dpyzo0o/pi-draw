@@ -44,3 +44,13 @@ pi install .
 - Screenshots are written to `/tmp/pi-draw-*.png`.
 - The tldraw and Excalidraw web UIs are loaded from public CDNs (`esm.sh` and `unpkg.com`).
 - tldraw and Excalidraw use separate browser persistence and their editable scene formats are not converted between each other.
+
+## 本地开发
+
+```bash
+# 安装依赖（含 TypeScript 类型声明）
+npm install
+
+# 类型检查
+npx tsc --noEmit
+```
